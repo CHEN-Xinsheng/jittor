@@ -9,6 +9,8 @@
 #include "acl_jittor.h"
 #include "utils/str_utils.h"
 #include <chrono>
+#include <cstdlib>
+#include <string>
 #include <thread>
 #include "aclnn/aclnn.h"
 
@@ -62,9 +64,20 @@ namespace jittor
             CHECK_ACL(aclInit(nullptr));
             uint device_count = 0;
             deviceId = 0;
+            // patched: allow device id override via env var (NPU-VISIBLE-DEVICES / ASCEND_RT_VISIBLE_DEVICES)
+            const char* dev_env = std::getenv("JITTOR_ACL_DEVICE_ID");
+            if (!dev_env || !*dev_env) dev_env = std::getenv("NPU_VISIBLE_DEVICES");
+            if (!dev_env || !*dev_env) dev_env = std::getenv("ASCEND_RT_VISIBLE_DEVICES");
+            if (dev_env && *dev_env) {
+                // take the first comma/space separated id
+                std::string s(dev_env);
+                size_t pos = s.find_first_of(", ");
+                if (pos != std::string::npos) s = s.substr(0, pos);
+                try { deviceId = std::stoi(s); } catch (...) { deviceId = 0; }
+            }
             // 获取可用的Device数量
             CHECK_ACL(aclrtGetDeviceCount(&device_count));
-            LOGi << "Found ACL device number:" << device_count;
+            LOGi << "Found ACL device number:" << device_count << ", using deviceId=" << deviceId;
             CHECK_ACL(aclrtSetDevice(deviceId));
             CHECK_ACL(aclrtCreateStream(&aclstream));
             // pthread_create(&acl_jittor_tid, nullptr, acl_jittor_process_callback, 0);

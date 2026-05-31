@@ -162,17 +162,31 @@ class GetItemACL(jt.Function):
 
     def execute(self, x, slices, return_x=None):
         if isinstance(slices, jt.Var) and slices.dtype == 'bool':
-            # assert False, "not support bool type now"
-            #TODO:优化
-            assert x.shape == slices.shape, "shape not match"
+            # patched: support prefix-mask (slices.shape is a prefix of x.shape) by converting to nonzero+gather
+            if tuple(x.shape) != tuple(slices.shape):
+                if len(slices.shape) <= len(x.shape) and tuple(x.shape[:len(slices.shape)]) == tuple(slices.shape):
+                    # patched: prefix-mask -> convert to int index and use IndexACL along dim 0
+                    idx = jt.nonzero(slices.flatten()).flatten()
+                    leading = 1
+                    for d in slices.shape:
+                        leading *= d
+                    rest = list(x.shape[len(slices.shape):])
+                    x_flat = x.reshape([leading] + rest)
+                    # Mark this as an index-style fwd so grad path knows what to do
+                    self.x_shape = list(x.shape)
+                    self.prefix_mask_idx = idx
+                    self.prefix_mask_rest = rest
+                    self.prefix_mask_leading = leading
+                    self.type_ = 'prefix_mask'
+                    out = x_flat[idx]
+                    return out
+                else:
+                    assert False, f"GetItemACL bool mask shape mismatch: x.shape={x.shape} slices.shape={slices.shape}"
             output_len = slices.sum().item()
-            # output = jt.empty((output_len,),dtype=x.dtype)
             x_len = x.numel()
             output = jt.empty((x_len), dtype=x.dtype)
             outputs = [output]
             inputs = [x, slices]
-            # print(inputs,outputs)
-            # print(output.shape)
             self.mask = slices
             self.type_ = 'mask'
             attr_code = f"""
@@ -216,7 +230,11 @@ class GetItemACL(jt.Function):
             if output_shape == []:
                 output_shape = [1]
             for ii in slices:
-                indices.append(jt.Var(ii).int32())
+                # patched: avoid jt.Var(jt.Var) which fails
+                if isinstance(ii, jt.Var):
+                    indices.append(ii.int32())
+                else:
+                    indices.append(jt.Var(ii).int32())
             if isinstance(slices[0],
                           jt.Var) or isinstance(slices[0], int) or isinstance(
                               slices[0], list) or isinstance(slices[0], tuple):
@@ -343,6 +361,11 @@ class GetItemACL(jt.Function):
                                  attr_code=attr_code)[0]
             result.sync()
             return result, None
+        elif self.type_ == 'prefix_mask':
+            # scatter grad back to leading dim with zeros elsewhere
+            zero = jt.zeros([self.prefix_mask_leading] + self.prefix_mask_rest, dtype=grad_output.dtype)
+            zero[self.prefix_mask_idx] = grad_output
+            return zero.reshape(self.x_shape), None
         elif self.type_ == 'slicev2':
             begins = self.begins
             ends = self.ends

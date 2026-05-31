@@ -472,7 +472,13 @@ namespace jittor
         }
         else
         {
-            LOGv << "compile finish" << op;
+            // patched: prefer mapped acl ops if registered; otherwise, custom ops (still in op_info_map after init_acl_ops) compile via jit_run
+            extern unordered_map<string, OpInfo> op_info_map;
+            if (acl_ops.count(op->name()) == 0 && op_info_map.count(op->name())) {
+                LOGv << "compile finish (custom op via jit_run)" << op;
+                return oc.compile(op->get_jit_key(get_jk()), *src);
+            }
+            LOGv << "compile finish (mapped acl)" << op;
             return &exec_mapped_acl_ops;
         }
         return do_compile_inner(op);

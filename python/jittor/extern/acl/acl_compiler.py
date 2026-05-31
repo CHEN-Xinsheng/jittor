@@ -359,9 +359,67 @@ def change_function():
 
     from .aclops.getitem_op import GetItemACL
 
+    def _getitem_via_gather(x, slices):
+        # patched: handle mixed (slice, jt.Var) indexing without falling back into the wrapped __getitem__
+        # Strategy: pick out var_dim and var_idx, then gather along that axis. Slice dims handled first as full-slice or simple slice.
+        # Assumes there is exactly one jt.Var (1-D int) in slices; falls back to numpy if more complex.
+        var_dim = None
+        var_idx = None
+        for d, s in enumerate(slices):
+            if isinstance(s, jt.Var):
+                if var_dim is None:
+                    var_dim, var_idx = d, s
+                else:
+                    # multiple vars; let original logic try
+                    return None
+        if var_dim is None:
+            return None
+        # Apply non-var slices first (using SliceV2 via GetItemACL on slice-only tuple, which is supported)
+        ndim = x.ndim
+        pre_slices = []
+        for d, s in enumerate(slices):
+            if d == var_dim:
+                pre_slices.append(slice(None, None, None))
+            elif isinstance(s, slice):
+                pre_slices.append(s)
+            elif isinstance(s, int):
+                # convert to (i, i+1, 1) so we can squeeze later; jittor SliceV2 will produce size-1
+                pre_slices.append(slice(s, s + 1, 1))
+            else:
+                return None
+        # Pad with full slices if shorter than ndim
+        while len(pre_slices) < ndim:
+            pre_slices.append(slice(None, None, None))
+        try:
+            tmp = GetItemACL()(x, tuple(pre_slices), None)
+        except Exception:
+            return None
+        # Now do gather along var_dim
+        # Build idx with same ndim by unsqueezing then broadcasting
+        idx = var_idx.int32()
+        # expand to ndim with broadcast shape
+        shape = [1] * ndim
+        shape[var_dim] = idx.shape[0]
+        idx_expanded = idx.reshape(shape)
+        bshape = list(tmp.shape)
+        bshape[var_dim] = idx.shape[0]
+        idx_expanded = idx_expanded.broadcast(bshape)
+        out = jt.gather(tmp, var_dim, idx_expanded)
+        # Squeeze int-collapsed dims
+        for d in range(len(slices)):
+            if isinstance(slices[d], int):
+                out = out.squeeze(d)
+        return out
+
+
     def getitem_acl(x, slices, return_x=None):
         if isinstance(slices, jt.Var):
             return GetItemACL()(x, slices, return_x)
+        # patched: handle (slice, jt.Var) indexing via gather to avoid infinite recursion
+        if isinstance(slices, tuple) and any(isinstance(s, jt.Var) for s in slices):
+            out = _getitem_via_gather(x, slices)
+            if out is not None:
+                return out
         
         # Transform numpy int to int
         if isinstance(slices, (np.int8, np.int16, np.int32, np.int64)):
@@ -388,14 +446,14 @@ def change_function():
             result = []
             pos = 0
 
-            not_none_cnt = len(slices) - slices.count(None)
+            not_none_cnt = len(slices) - sum(1 for _s in slices if _s is None)  # patched: avoid jt.Var __eq__ on None
             for s in slices:
                 if isinstance(s, int):
                     continue
                 elif s is None:
                     result.append(pos)
                     pos += 1
-                elif s == Ellipsis:
+                elif s is Ellipsis:  # patched: identity check
                     pos += 1 + x.ndim - not_none_cnt
                 else:
                     pos += 1
@@ -637,19 +695,50 @@ def change_function():
 
     jt.getitem = warp(jt.contrib.getitem, getitem_acl)
     fake_getitem = jt.Var.getitem
-    jt.Var.getitem = lambda x, slices, return_x=None: warp(
-        fake_getitem, getitem_acl)(x, slices)
-    jt.Var.slice_var = lambda x, slices, return_x=None: warp(
-        fake_getitem, getitem_acl)(x, slices)
-    jt.Var.__getitem__ = lambda x, slices, return_x=None: warp(
-        fake_getitem, getitem_acl)(x, slices)
+    # patched: provide a CPU fallback that converts bool-mask slices into int-index slices,
+    # so that x[bool_var] works even when use_acl=0 (the underlying C getitem rejects bool var slices).
+    def _has_bool_var(slices):
+        if isinstance(slices, jt.Var) and slices.dtype == 'bool':
+            return True
+        if isinstance(slices, tuple):
+            return any(isinstance(s, jt.Var) and s.dtype == 'bool' for s in slices)
+        return False
+    def _bool_to_int_slices(slices):
+        if isinstance(slices, jt.Var) and slices.dtype == 'bool':
+            return jt.nonzero(slices.flatten()).flatten()
+        if isinstance(slices, tuple):
+            out = []
+            for s in slices:
+                if isinstance(s, jt.Var) and s.dtype == 'bool':
+                    out.append(jt.nonzero(s.flatten()).flatten())
+                else:
+                    out.append(s)
+            return tuple(out)
+        return slices
+    def _getitem_dispatch(x, slices, return_x=None):
+        if jt.flags.use_acl:
+            return getitem_acl(x, slices, return_x)
+        if _has_bool_var(slices):
+            slices = _bool_to_int_slices(slices)
+        return fake_getitem(x, slices)
+    jt.Var.getitem = _getitem_dispatch
+    jt.Var.slice_var = _getitem_dispatch
+    jt.Var.__getitem__ = _getitem_dispatch
 
     jt.setitem = warp(jt.contrib.setitem, setitem_acl)
     fake_setitem = jt.Var.setitem
-    jt.Var.setitem = lambda x, slices, value: warp(
-        fake_setitem, setitem_acl, name='setitem')(x, slices, value)
-    jt.Var.__setitem__ = lambda x, slices, value: warp(
-        fake_setitem, setitem_acl, name='setitem')(x, slices, value)
+    # patched: accept the optional 3rd positional arg (reduce mode, e.g. used by jt.scatter)
+    # so calls like x.setitem(slices, value, reduce) don't blow up. We pass it through to the
+    # underlying setitem (CPU path) and just drop it for the ACL fast path (setitem_acl doesn't
+    # currently honor reduce; this only matters when use_acl=1 and a reduce mode is requested).
+    def _setitem_dispatch(x, slices, value, *extra):
+        if jt.flags.use_acl:
+            return setitem_acl(x, slices, value)
+        if extra:
+            return fake_setitem(x, slices, value, *extra)
+        return fake_setitem(x, slices, value)
+    jt.Var.setitem = _setitem_dispatch
+    jt.Var.__setitem__ = _setitem_dispatch
 
     fake_matmul = jt.Var.matmul
     jt.nn.bmm = warp(jt.nn.bmm, bmm_acl)
